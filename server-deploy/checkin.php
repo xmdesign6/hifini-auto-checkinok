@@ -43,6 +43,14 @@ function accountDomains(array $account): array
  */
 function httpRequest(string $url, string $method = 'GET', $body = null, array &$jar = [], array $extraHeaders = []): array
 {
+    // 请求节流：站点对高频请求会风控断连，两次请求间隔至少 1.2 秒
+    static $lastRequestAt = 0;
+    $now = microtime(true);
+    $wait = 1.2 - ($now - $lastRequestAt);
+    if ($wait > 0) {
+        usleep((int)($wait * 1000000));
+    }
+    $lastRequestAt = microtime(true);
     $headers = array_merge([
         'User-Agent: ' . UA,
         'Accept: */*',
@@ -79,17 +87,28 @@ function httpRequest(string $url, string $method = 'GET', $body = null, array &$
         curl_setopt($ch, CURLOPT_CAINFO, $cacert);
     }
 
-    $raw = curl_exec($ch);
-    if ($raw === false) {
-        $err = curl_error($ch);
-        $errno = curl_errno($ch);
-        curl_close($ch);
-        throw new RuntimeException("网络请求出错($errno): $err");
+    // 网络层重试：应对服务器 IP 被风控时偶发的空响应/断连（curl 52/56 等）
+    $raw = false;
+    $lastErrno = 0;
+    $lastError = '';
+    for ($attempt = 1; $attempt <= 4; $attempt++) {
+        $raw = curl_exec($ch);
+        if ($raw !== false) {
+            break;
+        }
+        $lastErrno = curl_errno($ch);
+        $lastError = curl_error($ch);
+        if ($attempt < 4) {
+            usleep(500000 * $attempt); // 0.5s / 1s / 1.5s 递增退避
+        }
     }
-
     $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $headerSize = (int)curl_getinfo($ch, CURLINFO_HEADER_SIZE);
     curl_close($ch);
+
+    if ($raw === false) {
+        throw new RuntimeException("网络请求出错($lastErrno): $lastError（已重试4次）");
+    }
 
     $headerText = substr($raw, 0, $headerSize);
     $bodyText = substr($raw, $headerSize);
@@ -163,32 +182,53 @@ function fetchGuardCookies(string $baseUrl, array &$jar): void
 /** 在指定域名上使用账号密码登录，成功返回 true（Cookie 写入 $jar） */
 function loginOnDomain(array $account, string $baseUrl, array &$jar): bool
 {
-    $jar = [];
+    $lastError = '';
 
-    // 先过 guard 反爬，拿到基础 Cookie
-    fetchGuardCookies($baseUrl, $jar);
+    for ($attempt = 1; $attempt <= 3; $attempt++) {
+        $jar = [];
+        try {
+            // 先过 guard 反爬，拿到基础 Cookie
+            fetchGuardCookies($baseUrl, $jar);
 
-    $response = httpRequest($baseUrl . '/user-login.htm', 'POST', [
-        'email' => $account['username'],
-        // 站点前端逻辑：提交前将密码 MD5 加密（见站点 view/js/md5.js 与登录页 JS）
-        'password' => md5($account['password']),
-    ], $jar, [
-        'Content-Type: application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With: XMLHttpRequest',
-        'Referer: ' . $baseUrl . '/user-login.htm',
-    ]);
+            $response = httpRequest($baseUrl . '/user-login.htm', 'POST', [
+                'email' => $account['username'],
+                // 站点前端逻辑：提交前将密码 MD5 加密（见站点 view/js/md5.js 与登录页 JS）
+                'password' => md5($account['password']),
+            ], $jar, [
+                'Content-Type: application/x-www-form-urlencoded; charset=UTF-8',
+                'X-Requested-With' => 'XMLHttpRequest',
+                'Referer: ' . $baseUrl . '/user-login.htm',
+            ]);
 
-    $json = json_decode($response['body'], true);
-    if (!is_array($json)) {
-        throw new RuntimeException("登录响应格式异常（可能被拦截）");
+            $json = json_decode($response['body'], true);
+            if (!is_array($json)) {
+                // 诊断：截取响应片段（去标签和换行），便于定位是 guard 拦截还是其他页面
+                $snippet = preg_replace('/\s+/', ' ', trim(strip_tags($response['body'])));
+                $snippet = substr($snippet, 0, 120); // 按字节截断即可，仅用于诊断
+                throw new RuntimeException("登录响应非 JSON（疑似被风控拦截，响应片段: {$snippet}）");
+            }
+            if (($json['code'] ?? null) !== SUCCESS_CODE) {
+                // 密码错误等确定性失败无需重试
+                throw new RuntimeException('登录失败: ' . ($json['message'] ?? '未知错误'), 1);
+            }
+            if (!isset($jar['bbs_sid']) || !isset($jar['bbs_token'])) {
+                throw new RuntimeException('登录成功但未获取到有效 Cookie');
+            }
+            return true;
+        } catch (Exception $e) {
+            $lastError = $e->getMessage();
+            // code=1 表示确定性失败（密码错误等），不再重试
+            if ($e->getCode() === 1) {
+                throw $e;
+            }
+            if ($attempt < 3) {
+                logLine('【' . ($account['name'] ?? '') . '】: 登录第 ' . $attempt . ' 次失败（' . $lastError . '），重试中...');
+                usleep(1000000);
+            }
+        }
     }
-    if (($json['code'] ?? null) !== SUCCESS_CODE) {
-        throw new RuntimeException('登录失败: ' . ($json['message'] ?? '未知错误'));
-    }
-    if (!isset($jar['bbs_sid']) || !isset($jar['bbs_token'])) {
-        throw new RuntimeException('登录成功但未获取到有效 Cookie');
-    }
-    return true;
+
+    throw new RuntimeException($lastError);
 }
 
 // ==================== 签到 ====================

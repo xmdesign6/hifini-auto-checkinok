@@ -152,47 +152,67 @@ function mergeCookies(originalCookie, setCookieList) {
 
 // ==================== 登录 ====================
 
-// 使用账号密码在指定域名上登录，返回签到所需的 Cookie（bbs_sid + bbs_token）
+// 使用账号密码在指定域名上登录，返回签到所需的 Cookie（bbs_sid + bbs_token）；带重试应对风控
 async function loginOnDomain(account, baseUrl) {
-  // 站点前端逻辑：提交前将密码 MD5 加密（见 view/js/md5.js 与登录页 JS）
   const password = md5(account.password);
+  let lastError = '';
 
-  // 先过 guard 反爬，拿到基础 Cookie
-  const guardCookie = await fetchGuardCookies(baseUrl);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      // 先过 guard 反爬，拿到基础 Cookie
+      const guardCookie = await fetchGuardCookies(baseUrl);
 
-  const response = await fetch(`${baseUrl}/user-login.htm`, {
-    method: "POST",
-    headers: {
-      ...defaultHeaders,
-      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-      "X-Requested-With": "XMLHttpRequest",
-      Referer: `${baseUrl}/user-login.htm`,
-      Cookie: guardCookie,
-    },
-    body: new URLSearchParams({
-      email: account.username,
-      password,
-    }).toString(),
-  });
+      const response = await fetch(`${baseUrl}/user-login.htm`, {
+        method: "POST",
+        headers: {
+          ...defaultHeaders,
+          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+          "X-Requested-With": "XMLHttpRequest",
+          Referer: `${baseUrl}/user-login.htm`,
+          Cookie: guardCookie,
+        },
+        body: new URLSearchParams({
+          email: account.username,
+          password,
+        }).toString(),
+      });
 
-  if (!response.ok) {
-    throw new Error(`登录请求出错 - ${response.status}`);
+      if (!response.ok) {
+        throw new Error(`登录请求出错 - ${response.status}`);
+      }
+
+      const text = await response.text();
+      let responseJson;
+      try {
+        responseJson = JSON.parse(text);
+      } catch (error) {
+        const snippet = text.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+        throw new Error(`登录响应非 JSON（疑似被风控拦截，响应片段: ${snippet}）`);
+      }
+
+      if (responseJson.code !== responseSuccessCode) {
+        // 密码错误等确定性失败无需重试
+        const err = new Error(`登录失败: ${responseJson.message}`);
+        err.deterministic = true;
+        throw err;
+      }
+
+      const cookie = mergeCookies(guardCookie, extractCookies(response));
+      if (!cookie.includes("bbs_sid") || !cookie.includes("bbs_token")) {
+        throw new Error(`登录成功但未获取到有效 Cookie。`);
+      }
+      return cookie;
+    } catch (error) {
+      lastError = error.message;
+      if (error.deterministic) throw error;
+      if (attempt < 3) {
+        console.log(`【${account.name}】: 登录第 ${attempt} 次失败（${lastError}），重试中...`);
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
+    }
   }
 
-  const responseJson = await response.json();
-
-  if (responseJson.code !== responseSuccessCode) {
-    throw new Error(`登录失败: ${responseJson.message}`);
-  }
-
-  // 登录成功后在 guard Cookie 基础上合并登录下发的 bbs_sid / bbs_token
-  const cookie = mergeCookies(guardCookie, extractCookies(response));
-
-  if (!cookie.includes("bbs_sid") || !cookie.includes("bbs_token")) {
-    throw new Error(`登录成功但未获取到有效 Cookie。`);
-  }
-
-  return cookie;
+  throw new Error(lastError);
 }
 
 // 多域名容灾登录：依次尝试所有域名，返回 { cookie, baseUrl }
