@@ -55,6 +55,8 @@ function httpRequest(string $url, string $method = 'GET', $body = null, array &$
         'User-Agent: ' . UA,
         'Accept: */*',
         'Accept-Language: zh-CN,zh;q=0.9',
+        'Accept-Encoding: gzip, deflate',
+        'Connection: keep-alive',
     ], $extraHeaders);
 
     if (!empty($jar)) {
@@ -69,11 +71,12 @@ function httpRequest(string $url, string $method = 'GET', $body = null, array &$
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_HEADER => true,
-        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_FOLLOWLOCATION => true,  // 备用域名会 301 跳转到主域名，必须跟随
         CURLOPT_CONNECTTIMEOUT => 15,
         CURLOPT_TIMEOUT => 30,
         CURLOPT_HTTPHEADER => $headers,
         CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1, // 站点对 HTTP/2 请求会返回异常页面
     ]);
 
     if ($method === 'POST') {
@@ -112,6 +115,14 @@ function httpRequest(string $url, string $method = 'GET', $body = null, array &$
 
     $headerText = substr($raw, 0, $headerSize);
     $bodyText = substr($raw, $headerSize);
+
+    // 若响应是 gzip 压缩则解压
+    if (stripos($headerText, 'content-encoding: gzip') !== false && function_exists('gzdecode')) {
+        $decoded = @gzdecode($bodyText);
+        if ($decoded !== false) {
+            $bodyText = $decoded;
+        }
+    }
 
     // 解析 Set-Cookie 合并进 Jar（新值覆盖旧值）
     foreach (preg_split('/\r?\n/', $headerText) as $line) {
@@ -198,6 +209,7 @@ function loginOnDomain(array $account, string $baseUrl, array &$jar): bool
                 'Content-Type: application/x-www-form-urlencoded; charset=UTF-8',
                 'X-Requested-With' => 'XMLHttpRequest',
                 'Referer: ' . $baseUrl . '/user-login.htm',
+                'Origin: ' . $baseUrl,
             ]);
 
             $json = json_decode($response['body'], true);
